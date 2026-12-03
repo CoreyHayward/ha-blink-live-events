@@ -74,6 +74,35 @@ class HomeAssistantDeliveryTests(unittest.TestCase):
         self.assertNotIn("private-persistent-id", serialized)
         self.assertNotIn("private-blink-transaction-id", serialized)
 
+    def test_device_ids_are_forwarded_as_strings(self) -> None:
+        record = _motion_record()
+        record["payload"].update({"camera": "123456", "network": "7890"})
+        event = build_ha_event(record)
+        self.assertEqual(event["camera_id"], "123456")
+        self.assertEqual(event["network_id"], "7890")
+
+    def test_numeric_device_ids_are_forwarded_as_strings(self) -> None:
+        # A push whose JSON payload carries the IDs as numbers.
+        record = _motion_record()
+        record["payload"].update({"camera": 123456, "network": 7890})
+        event = build_ha_event(record)
+        self.assertEqual(event["camera_id"], "123456")
+        self.assertEqual(event["network_id"], "7890")
+
+    def test_camera_id_falls_back_to_target_id(self) -> None:
+        record = _motion_record()
+        record["payload"].update({"target_id": 123456})
+        self.assertEqual(build_ha_event(record)["camera_id"], "123456")
+
+    def test_missing_or_invalid_device_ids_are_omitted(self) -> None:
+        for camera in (None, "", "  ", True, False, 1.5, {"id": 1}, [1]):
+            with self.subTest(camera=camera):
+                record = _motion_record()
+                record["payload"].update({"camera": camera, "network": camera})
+                event = build_ha_event(record)
+                self.assertIsNone(event["camera_id"])
+                self.assertIsNone(event["network_id"])
+
     def test_unrecognized_event_is_delivered_with_safe_metadata(self) -> None:
         event = build_ha_event(_other_record())
         serialized = json.dumps(event)
