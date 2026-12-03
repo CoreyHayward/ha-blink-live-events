@@ -49,6 +49,8 @@ def normalize_event(body: dict[str, Any]) -> dict[str, Any] | None:
         ("category", 80),
         ("event_type", 80),
         ("camera_name", 120),
+        ("camera_id", 80),
+        ("network_id", 80),
         ("provider_timestamp", 48),
         ("created_at", 48),
         ("received_at", 48),

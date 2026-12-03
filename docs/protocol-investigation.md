@@ -7,6 +7,7 @@ This document records protocol findings used by the receiver. Blink may change t
 - The Blink Android app uses Firebase Cloud Messaging (FCM) and a separate Blink client association request. A public FCM sender ID alone is insufficient to register a receiver.
 - Blink associates the FCM registration with a client through its client update API, which includes a notification key. The receiver uses a separate Blink client ID and session; it does not reuse an existing BlinkPy, Home Assistant, or live-view proxy session.
 - Current Android app notification handling maps `category=media,event_type=button_press` to a doorbell press. It reports doorbell PIR movement as `category=media,event_type=pir`; the receiver classifies that as motion. Other motion events use `category=motion,event_type=cloud_motion` or `cam2sm_motion`.
+- Captured pushes include a numeric camera identifier in `camera` (also present as `target_id`) and a numeric network identifier in `network`. The receiver forwards these as optional `camera_id` and `network_id` fields; account IDs and FCM identifiers remain private. Product/model information was not present in the captured event payloads.
 - Blink may request a notification receipt. When the associated transaction and tier fields are present, the receiver sends the requested acknowledgement.
 - Pushes are received over Google's Mobile Connection Server (MCS) transport. The receiver responds to server heartbeats, saves messages before acknowledging the stream, and resumes using recent persistent IDs.
 

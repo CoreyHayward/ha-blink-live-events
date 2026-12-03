@@ -71,7 +71,7 @@ flowchart LR
     H -->|HA event bus| X[Custom integrations, scripts, and other consumers]
 ```
 
-The receiver holds its own FCM identity and Blink client session. Home Assistant never receives Blink account credentials. The receiver forwards event metadata and any Blink video description title and text to Home Assistant. Private FCM IDs, Blink account IDs, transaction IDs, and raw push payloads stay in the receiver's private data volume.
+The receiver holds its own FCM identity and Blink client session. Home Assistant never receives Blink account credentials. The receiver forwards sanitized event metadata, including optional camera and network IDs, and any Blink video description title and text to Home Assistant. Private FCM IDs, Blink account IDs, transaction IDs, and raw push payloads stay in the receiver's private data volume.
 
 ## Installation
 
@@ -152,13 +152,15 @@ The integration fires `blink_live_events_event` once for every accepted push. Au
 | `event_type` | Blink's event type, such as `button_press`, `cam2sm_motion`, `pir`, or `cv_motion`. |
 | `ha_event_type` | HA semantic type: `ring` for a doorbell or `motion` for a camera. |
 | `camera_name` | Blink camera name for motion events, when included by Blink. |
+| `camera_id` | Blink camera identifier when included in the push. Derived from `camera`, falling back to `target_id`. |
+| `network_id` | Blink network identifier when included in the push. Derived from `network`. |
 | `provider_timestamp` | Provider send time in UTC, when present. |
 | `created_at` | Blink event timestamp, when present. |
 | `received_at` | Receiver UTC receipt timestamp. |
 | `title` | Blink’s notification title for `smart_video_description` events, when present, up to 160 characters. |
 | `description` | Blink’s description text for `smart_video_description` events, when present, up to 1,024 characters. |
 
-Optional fields may be absent if the Blink push does not include them. For `other`, the minimum accepted fields are `event_id` and a non-empty `event_type`. The `event_type` field is Blink's raw event type; `ha_event_type` is present only for recognized doorbell and motion events. Event entity states use `ring` and `motion`, and their attributes contain sanitized metadata (with Blink's raw type exposed as `blink_event_type`).
+Optional fields may be absent if the Blink push does not include them. `camera_id` and `network_id` are additive optional fields under schema version 1, so existing consumers can ignore them. For `other`, the minimum accepted fields are `event_id` and a non-empty `event_type`. The `event_type` field is Blink's raw event type; `ha_event_type` is present only for recognized doorbell and motion events. Event entity states use `ring` and `motion`, and their attributes contain sanitized metadata (with Blink's raw type exposed as `blink_event_type`).
 
 ### Build your own automation
 
@@ -189,6 +191,17 @@ triggers:
     event_data:
       classification: camera_motion
       camera_name: "Camera 1"
+```
+
+If camera names are duplicated or may change, target the camera by its `camera_id` instead. You can see the ID in the event data in Developer Tools → Events while listening for `blink_live_events_event`:
+
+```yaml
+triggers:
+  - trigger: event
+    event_type: blink_live_events_event
+    event_data:
+      classification: camera_motion
+      camera_id: "123456"
 ```
 
 For a complete example from my setup, see [`examples/automation-notify-with-snapshot.yaml`](examples/automation-notify-with-snapshot.yaml). It maps my three camera names to their proxy entities and sends a text notification immediately. It then asks the proxy for a fresh snapshot; the proxy refresh action returns after Blink's image is cached. Home Assistant saves it with [`camera.snapshot`](https://www.home-assistant.io/actions/camera.snapshot/) and sends the image with the same notification tag, so Companion replaces the text version with the image version. [Companion supports replacing a notification by reusing its tag](https://companion.home-assistant.io/docs/notifications/notifications-basic/#replacing). Replace the camera and phone entity IDs with your own. The proxy refresh button wakes the camera and uses battery power. The example saves a unique image per event under `/media`; remove older images periodically. Companion attachments use Home Assistant's authenticated [`/media/local/` path](https://companion.home-assistant.io/docs/notifications/notification-attachments/).
