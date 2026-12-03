@@ -374,11 +374,14 @@ def associate_fcm_token(
     data_dir: Path,
     client_name: str = "Blink Live Events",
     callback_url: str | None = None,
+    interactive: bool = True,
 ) -> Path:
     """Create/refresh a separate Blink session and associate this FCM token.
 
     With callback_url, finish the sign-in that start_sign_in began instead of
-    refreshing the stored session or prompting on a terminal.
+    refreshing the stored session or prompting on a terminal. With
+    interactive=False (the listener's automatic recovery), a session that
+    cannot be refreshed raises sign_in_required instead of prompting.
     """
     ensure_private_dir(data_dir)
     fcm_state = _ready_fcm_state(data_dir)
@@ -391,7 +394,11 @@ def associate_fcm_token(
         try:
             auth_state = _oauth_token(auth_state, data_dir)
         except BlinkAccountError:
+            if not interactive:
+                raise BlinkAccountError("oauth", "sign_in_required") from None
             auth_state = _hosted_android_login(data_dir)
+    elif not interactive:
+        raise BlinkAccountError("oauth", "sign_in_required")
     else:
         auth_state = _hosted_android_login(data_dir)
 

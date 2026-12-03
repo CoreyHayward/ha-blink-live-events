@@ -17,7 +17,7 @@ The historical [BlinkPy discussion #770](https://github.com/fronzbot/blinkpy/dis
 
 Real physical doorbell presses and motion-only activity were matched to direct FCM pushes on one Blink Video Doorbell (model `lotus`), one Blink Mini Pan-Tilt Camera (OWL; model `mini/owl`), and two Blink Outdoor 3 cameras (model `catalina`). Doorbell motion and Pan-Tilt motion arrived as `category=media,event_type=pir`; motion from both Outdoor 3 cameras arrived as `category=motion,event_type=cam2sm_motion`. The receiver forwarded the Pan-Tilt PIR event as `camera_motion`, and a Home Assistant alert was observed. Doorbell presses and motion events from the other tested cameras were also forwarded to HA and observed by automations. This established that the event path works without polling a camera media list or waiting for a clip.
 
-Validation is evidence for the tested Blink app/backend version, not a guarantee of permanent compatibility. FCM token renewal and re-association after token rotation remain manual. The production receiver should be monitored and revalidated after Blink Android app updates.
+Validation is evidence for the tested Blink app/backend version, not a guarantee of permanent compatibility. When Google rejects the FCM login, the listener renews the FCM identity and re-associates it with Blink automatically; a token that silently stops receiving pushes is not detected. The production receiver should be monitored and revalidated after Blink Android app updates.
 
 ## Implementation references
 
