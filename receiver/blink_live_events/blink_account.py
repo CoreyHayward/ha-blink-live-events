@@ -29,6 +29,7 @@ OAUTH_SCOPE = "client"
 OAUTH_AUTH_APP_VERSION = "Version 60.0"
 OAUTH_LOGIN_TTL_SECONDS = 15 * 60
 AUTH_STATE_NAME = "blink-auth.json"
+PENDING_SIGN_IN_NAME = "blink-sign-in-pending.json"
 
 
 class BlinkAccountError(RuntimeError):
@@ -213,15 +214,62 @@ def _callback_code(callback_url: str, expected_state: str) -> str:
     return codes[0]
 
 
+def _new_sign_in() -> dict[str, Any]:
+    """Fresh PKCE secrets for one hosted sign-in. Private: never print them."""
+    return {
+        "format": 1,
+        "hardware_id": str(uuid.uuid4()).upper(),
+        "oauth_state": _base64url(secrets.token_bytes(32)),
+        "verifier": _base64url(secrets.token_bytes(64)),
+        "started_at": time.time(),
+    }
+
+
+def _sign_in_url(pending: dict[str, Any]) -> str:
+    challenge = _base64url(hashlib.sha256(pending["verifier"].encode("ascii")).digest())
+    return _authorization_url(pending["hardware_id"], pending["oauth_state"], challenge)
+
+
+def _sign_in_expired(pending: dict[str, Any]) -> bool:
+    return time.time() > float(pending.get("started_at", 0) or 0) + OAUTH_LOGIN_TTL_SECONDS
+
+
+def _exchange_callback(
+    data_dir: Path, pending: dict[str, Any], callback: str
+) -> dict[str, Any]:
+    if _sign_in_expired(pending):
+        raise BlinkAccountError("oauth_callback", "sign_in_expired")
+    authorization_code = _callback_code(callback, pending["oauth_state"])
+    status, _, response = _request(
+        "POST",
+        OAUTH_TOKEN_URL,
+        headers={"Accept": "application/json"},
+        form={
+            "grant_type": "authorization_code",
+            "redirect_uri": OAUTH_REDIRECT_URI,
+            "code": authorization_code,
+            "code_verifier": pending["verifier"],
+            "client_id": OAUTH_CLIENT_ID,
+        },
+    )
+    if status != 200:
+        raise BlinkAccountError("oauth_token_exchange", f"http_{status}")
+    token_data = _json_object(response, "oauth_token_exchange")
+    state = {
+        "format": 2,
+        "hardware_id": pending["hardware_id"],
+        "oauth_client_id": OAUTH_CLIENT_ID,
+        **_token_fields(token_data),
+    }
+    atomic_json(data_dir / AUTH_STATE_NAME, state)
+    return state
+
+
 def _hosted_android_login(data_dir: Path) -> dict[str, Any]:
     if not sys.stdin.isatty() or not sys.stderr.isatty():
         raise BlinkAccountError("oauth_login", "interactive_tty_required")
-    started_at = time.time()
-    hardware_id = str(uuid.uuid4()).upper()
-    oauth_state = _base64url(secrets.token_bytes(32))
-    verifier = _base64url(secrets.token_bytes(64))
-    challenge = _base64url(hashlib.sha256(verifier.encode("ascii")).digest())
-    authorization_url = _authorization_url(hardware_id, oauth_state, challenge)
+    pending = _new_sign_in()
+    authorization_url = _sign_in_url(pending)
     print(
         "\nOpen this Blink-hosted sign-in URL in a trusted browser. Complete the "
         "Blink sign-in and verification there; the receiver never sees your password or MFA code.\n",
@@ -231,32 +279,39 @@ def _hosted_android_login(data_dir: Path) -> dict[str, Any]:
     callback = getpass.getpass(
         "\nAfter Blink redirects to applinks.blink.com/signin/callback, paste the full address-bar URL here (hidden): "
     ).strip()
-    if time.time() > started_at + OAUTH_LOGIN_TTL_SECONDS:
+    return _exchange_callback(data_dir, pending, callback)
+
+
+def start_sign_in(data_dir: Path) -> str:
+    """Begin a hosted sign-in that a later --callback-url run finishes.
+
+    The PKCE secrets wait in a private file in the data directory, so the two
+    halves can run as separate commands without an interactive terminal.
+    Returns the Blink-hosted sign-in URL.
+    """
+    ensure_private_dir(data_dir)
+    _ready_fcm_state(data_dir)
+    pending = _new_sign_in()
+    atomic_json(data_dir / PENDING_SIGN_IN_NAME, pending)
+    return _sign_in_url(pending)
+
+
+def _finish_pending_sign_in(data_dir: Path, callback: str) -> dict[str, Any]:
+    pending_path = data_dir / PENDING_SIGN_IN_NAME
+    if not pending_path.exists():
+        raise BlinkAccountError("oauth_callback", "no_pending_sign_in")
+    pending = read_json(pending_path)
+    if _sign_in_expired(pending):
+        pending_path.unlink(missing_ok=True)
         raise BlinkAccountError("oauth_callback", "sign_in_expired")
-    authorization_code = _callback_code(callback, oauth_state)
-    status, _, response = _request(
-        "POST",
-        OAUTH_TOKEN_URL,
-        headers={"Accept": "application/json"},
-        form={
-            "grant_type": "authorization_code",
-            "redirect_uri": OAUTH_REDIRECT_URI,
-            "code": authorization_code,
-            "code_verifier": verifier,
-            "client_id": OAUTH_CLIENT_ID,
-        },
-    )
-    if status != 200:
-        raise BlinkAccountError("oauth_token_exchange", f"http_{status}")
-    token_data = _json_object(response, "oauth_token_exchange")
-    state = {
-        "format": 2,
-        "hardware_id": hardware_id,
-        "oauth_client_id": OAUTH_CLIENT_ID,
-        **_token_fields(token_data),
-    }
-    atomic_json(data_dir / AUTH_STATE_NAME, state)
-    return state
+    # A mistyped or mismatched callback leaves the pending sign-in in place,
+    # so the right URL can still be pasted before it expires.
+    _callback_code(callback, pending["oauth_state"])
+    # From here the one-time code is spent, whatever Blink answers.
+    try:
+        return _exchange_callback(data_dir, pending, callback)
+    finally:
+        pending_path.unlink(missing_ok=True)
 
 
 def _discover_account(state: dict[str, Any], data_dir: Path) -> dict[str, Any]:
@@ -307,15 +362,31 @@ def _discover_account(state: dict[str, Any], data_dir: Path) -> dict[str, Any]:
     return state
 
 
-def associate_fcm_token(data_dir: Path, client_name: str = "Blink Live Events") -> Path:
-    """Create/refresh a separate Blink session and associate this FCM token."""
-    ensure_private_dir(data_dir)
-    fcm_state = read_json(data_dir / "fcm-state.json")
+def _ready_fcm_state(data_dir: Path) -> dict[str, Any]:
+    fcm_path = data_dir / "fcm-state.json"
+    fcm_state = read_json(fcm_path) if fcm_path.exists() else {}
     if fcm_state.get("status") != "ready" or not fcm_state.get("fcm_token"):
         raise BlinkAccountError("fcm", "fcm_registration_not_ready")
+    return fcm_state
+
+
+def associate_fcm_token(
+    data_dir: Path,
+    client_name: str = "Blink Live Events",
+    callback_url: str | None = None,
+) -> Path:
+    """Create/refresh a separate Blink session and associate this FCM token.
+
+    With callback_url, finish the sign-in that start_sign_in began instead of
+    refreshing the stored session or prompting on a terminal.
+    """
+    ensure_private_dir(data_dir)
+    fcm_state = _ready_fcm_state(data_dir)
 
     auth_path = data_dir / AUTH_STATE_NAME
-    if auth_path.exists():
+    if callback_url is not None:
+        auth_state = _finish_pending_sign_in(data_dir, callback_url)
+    elif auth_path.exists():
         auth_state = read_json(auth_path)
         try:
             auth_state = _oauth_token(auth_state, data_dir)

@@ -119,6 +119,15 @@ docker compose -f receiver/compose.yaml run --rm -it blink-live-events register-
 
 `register-blink` prints a Blink-hosted sign-in URL. Sign in and complete verification in your browser, then paste the full callback URL into the hidden terminal prompt. Your password and verification code are entered only on Blink's page.
 
+**Without an interactive terminal** (a NAS UI, a remote shell, or automation): split sign-in into two commands. The first prints the URL and keeps the pending sign-in in the private data volume for 15 minutes. The second finishes it with the callback URL, read from stdin:
+
+```sh
+docker compose -f receiver/compose.yaml run --rm blink-live-events register-blink --start
+docker compose -f receiver/compose.yaml run --rm -T blink-live-events register-blink --callback-url -
+```
+
+Paste the callback URL into the second command and press Enter, or pipe it in. `--callback-url <url>` also works, but leaves the URL in your shell history. The code in it is single-use and only works with the private verifier in the data volume.
+
 Start the service and follow its logs:
 
 ```sh
