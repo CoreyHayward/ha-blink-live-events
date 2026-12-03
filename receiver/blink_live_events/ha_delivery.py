@@ -38,6 +38,16 @@ def _provider_timestamp(provider_sent_ms: Any) -> str | None:
         return None
 
 
+def _optional_payload_string(
+    payload: dict[str, Any], *keys: str, max_length: int
+) -> str | None:
+    for key in keys:
+        value = payload.get(key)
+        if isinstance(value, str) and (value := value.strip()):
+            return value[:max_length]
+    return None
+
+
 def build_ha_event(record: dict[str, Any]) -> dict[str, Any]:
     payload = record.get("payload") or {}
     event = {
@@ -48,6 +58,10 @@ def build_ha_event(record: dict[str, Any]) -> dict[str, Any]:
         "category": payload.get("category"),
         "event_type": payload.get("event_type"),
         "camera_name": payload.get("camera_name"),
+        "camera_id": _optional_payload_string(
+            payload, "camera", "target_id", max_length=80
+        ),
+        "network_id": _optional_payload_string(payload, "network", max_length=80),
         "provider_timestamp": _provider_timestamp(record.get("provider_sent_ms")),
         "created_at": payload.get("created_at"),
         "received_at": record.get("received_at"),
