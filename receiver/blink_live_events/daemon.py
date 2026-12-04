@@ -2,17 +2,43 @@ from __future__ import annotations
 
 import signal
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 from ..vendor.fcm_receiver.fcm_client import FCMClient
+from .blink_account import BlinkAccountError, associate_fcm_token
 from .capture import MessageCapture
+from .fcm_registration import RegistrationError, renew_fcm
 from .ha_delivery import (
     initialize_delivery_checkpoint,
     run_delivery_worker,
     webhook_url_from_environment,
 )
 from .state import read_json
+
+
+# A second rejection this soon after renewing means renewal is not the fix;
+# stop rather than register new identities in a loop.
+RENEWAL_COOLDOWN_SECONDS = 15 * 60
+
+
+def _renew_registration(data_dir: Path) -> None:
+    """Replace a rejected FCM identity and point the Blink client at it."""
+    renew_fcm(data_dir)
+    associate_fcm_token(data_dir, interactive=False)
+
+
+def _renewal_failure(error: Exception) -> RuntimeError:
+    if isinstance(error, BlinkAccountError) and error.reason == "sign_in_required":
+        return RuntimeError(
+            "FCM transport login rejected and the receiver's FCM identity was renewed, "
+            "but Blink needs a new sign-in to use it; run register-blink"
+        )
+    return RuntimeError(
+        f"FCM transport login rejected and automatic renewal failed ({error}); "
+        "run register-fcm and register-blink"
+    )
 
 
 def listen(data_dir: Path, heartbeat_seconds: int = 600) -> None:
@@ -28,15 +54,10 @@ def listen(data_dir: Path, heartbeat_seconds: int = 600) -> None:
     webhook_url = webhook_url_from_environment()
     delivery_wake = threading.Event()
     capture = MessageCapture(data_dir, on_event=delivery_wake.set if webhook_url else None)
-    client = FCMClient()
-    client.android_id = int(fcm_state["android_id"])
-    client.security_token = int(fcm_state["security_token"])
-    client.persistent_ids = list(fcm_state.get("received_persistent_ids", []))[-1000:]
-    client.project_id = str(fcm_state.get("project_id", ""))
-    client.heartbeat_interval_sec = heartbeat_seconds
 
     login_failed = threading.Event()
     stop_requested = threading.Event()
+    current: dict[str, Any] = {"client": None}
 
     def request_stop(_signum: int, _frame: Any) -> None:
         stop_requested.set()
@@ -59,7 +80,7 @@ def listen(data_dir: Path, heartbeat_seconds: int = 600) -> None:
         print("Home Assistant webhook forwarding is not configured", flush=True)
 
     def on_raw_message(message: Any, _identifier: str) -> None:
-        capture.handle(message, client)
+        capture.handle(message, current["client"])
 
     def on_status(status: str, _identifier: str) -> None:
         if status == "connected":
@@ -72,19 +93,50 @@ def listen(data_dir: Path, heartbeat_seconds: int = 600) -> None:
         elif status == "disconnected":
             print("FCM transport disconnected", flush=True)
 
-    client.on_raw_message = on_raw_message
-    client.on_connection_status = on_status
-    client.start_listening()
+    def start_client() -> None:
+        state = read_json(fcm_state_path)
+        client = FCMClient()
+        client.android_id = int(state["android_id"])
+        client.security_token = int(state["security_token"])
+        client.persistent_ids = list(state.get("received_persistent_ids", []))[-1000:]
+        client.project_id = str(state.get("project_id", ""))
+        client.heartbeat_interval_sec = heartbeat_seconds
+        client.on_raw_message = on_raw_message
+        client.on_connection_status = on_status
+        current["client"] = client
+        login_failed.clear()
+        client.start_listening()
+
+    last_renewal: float | None = None
+    start_client()
     try:
         while True:
             if login_failed.is_set():
-                raise RuntimeError("FCM transport login rejected; check the independent registration state")
+                current["client"].close()
+                if (
+                    last_renewal is not None
+                    and time.monotonic() - last_renewal < RENEWAL_COOLDOWN_SECONDS
+                ):
+                    raise RuntimeError(
+                        "FCM transport login rejected again right after renewal; "
+                        "run register-fcm and register-blink"
+                    )
+                print("Renewing the receiver's FCM identity", flush=True)
+                try:
+                    _renew_registration(data_dir)
+                except (RegistrationError, BlinkAccountError) as error:
+                    raise _renewal_failure(error) from None
+                last_renewal = time.monotonic()
+                print("FCM identity renewed and associated with Blink; reconnecting", flush=True)
+                start_client()
+                continue
             if stop_requested.wait(1):
                 break
         print("Stopping Blink Live Events receiver", flush=True)
     finally:
         stop_requested.set()
         delivery_wake.set()
-        client.close()
+        if current["client"] is not None:
+            current["client"].close()
         if delivery_thread is not None:
             delivery_thread.join(timeout=3)

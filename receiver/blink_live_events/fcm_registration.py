@@ -131,57 +131,36 @@ def _private_state(config: dict[str, str], fis: dict[str, Any], fid: str,
     }
 
 
-def register_fcm(firebase_config: Path | None, data_dir: Path) -> Path:
-    """Register an independent Android-app FCM identity and store it privately."""
-    ensure_private_dir(data_dir)
-    socket.setdefaulttimeout(25)
-    state_path = data_dir / STATE_NAME
-    if state_path.exists():
-        state = read_json(state_path)
-        if state.get("status") == "ready":
-            return state_path
-        if (
-            not state.get("status")
-            and state.get("fcm_token")
-            and state.get("android_id")
-            and state.get("security_token")
-        ):
-            # Migrate the private state created by the earlier investigation
-            # script, which stored a working token without a status field.
-            state["status"] = "ready"
-            state.setdefault("received_persistent_ids", [])
-            atomic_json(state_path, state)
-            return state_path
-        if state.get("status") != "gcm_registration_pending":
-            raise RegistrationError("state", "existing_state_is_not_resumable")
-    else:
-        config = _load_config(firebase_config)
-        fid = _new_fid()
-        try:
-            fis = _create_firebase_installation(config, fid)
-        except urllib.error.HTTPError as error:
-            raise RegistrationError("firebase_installation", f"http_{error.code}") from None
-        except (urllib.error.URLError, TimeoutError, OSError):
-            raise RegistrationError("firebase_installation", "network_error") from None
+def _new_identity(config: dict[str, str]) -> dict[str, Any]:
+    """Create a Firebase installation and Android checkin: a pending identity."""
+    fid = _new_fid()
+    try:
+        fis = _create_firebase_installation(config, fid)
+    except urllib.error.HTTPError as error:
+        raise RegistrationError("firebase_installation", f"http_{error.code}") from None
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise RegistrationError("firebase_installation", "network_error") from None
 
-        checkin = AndroidCheckinRequest(
-            locale="en_US",
-            time_zone="GMT",
-            checkin=AndroidCheckinProto(type=DeviceType.DEVICE_ANDROID_OS),
-            version=3,
-        )
-        try:
-            android_id, security_token = send_gcm_checkin_request(checkin)
-        except urllib.error.HTTPError as error:
-            raise RegistrationError("android_checkin", f"http_{error.code}") from None
-        except (urllib.error.URLError, TimeoutError, OSError):
-            raise RegistrationError("android_checkin", "network_error") from None
-        except Exception:
-            raise RegistrationError("android_checkin", "protocol_error") from None
+    checkin = AndroidCheckinRequest(
+        locale="en_US",
+        time_zone="GMT",
+        checkin=AndroidCheckinProto(type=DeviceType.DEVICE_ANDROID_OS),
+        version=3,
+    )
+    try:
+        android_id, security_token = send_gcm_checkin_request(checkin)
+    except urllib.error.HTTPError as error:
+        raise RegistrationError("android_checkin", f"http_{error.code}") from None
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise RegistrationError("android_checkin", "network_error") from None
+    except Exception:
+        raise RegistrationError("android_checkin", "protocol_error") from None
 
-        state = _private_state(config, fis, fid, android_id, security_token)
-        atomic_json(state_path, state)
+    return _private_state(config, fis, fid, android_id, security_token)
 
+
+def _finish_registration(state: dict[str, Any], state_path: Path) -> Path:
+    """Register a pending identity with GCM and mark it ready."""
     app = {
         "gcm_sender_id": state["sender_id"],
         "android_package": ANDROID_PACKAGE,
@@ -220,3 +199,74 @@ def register_fcm(firebase_config: Path | None, data_dir: Path) -> Path:
             last_reason = "protocol_error"
             break
     raise RegistrationError("android_fcm_registration", last_reason)
+
+
+def register_fcm(firebase_config: Path | None, data_dir: Path) -> Path:
+    """Register an independent Android-app FCM identity and store it privately."""
+    ensure_private_dir(data_dir)
+    socket.setdefaulttimeout(25)
+    state_path = data_dir / STATE_NAME
+    if state_path.exists():
+        state = read_json(state_path)
+        if state.get("status") == "ready":
+            return state_path
+        if (
+            not state.get("status")
+            and state.get("fcm_token")
+            and state.get("android_id")
+            and state.get("security_token")
+        ):
+            # Migrate the private state created by the earlier investigation
+            # script, which stored a working token without a status field.
+            state["status"] = "ready"
+            state.setdefault("received_persistent_ids", [])
+            atomic_json(state_path, state)
+            return state_path
+        if state.get("status") != "gcm_registration_pending":
+            raise RegistrationError("state", "existing_state_is_not_resumable")
+    else:
+        state = _new_identity(_load_config(firebase_config))
+        atomic_json(state_path, state)
+
+    return _finish_registration(state, state_path)
+
+
+def _config_from_state(state: dict[str, Any]) -> dict[str, str] | None:
+    config = {
+        "google_api_key": state.get("api_key"),
+        "google_app_id": state.get("app_id"),
+        "project_id": state.get("project_id"),
+        "gcm_defaultSenderId": state.get("sender_id"),
+    }
+    if all(isinstance(value, str) and value for value in config.values()):
+        return config  # type: ignore[return-value]
+    return None
+
+
+def renew_fcm(data_dir: Path) -> Path:
+    """Replace a rejected FCM identity with a fresh one, without a human.
+
+    Reuses the Firebase config the current identity was registered with (or
+    the bundled config and environment overrides for older state) and keeps
+    the received persistent IDs, so nothing already captured is replayed. An
+    identity left pending by an interrupted renewal is finished instead.
+
+    The socket timeout is only set for these requests: in the listener the
+    process-wide default would also apply to the new MCS connection, which
+    sits idle between heartbeats.
+    """
+    ensure_private_dir(data_dir)
+    state_path = data_dir / STATE_NAME
+    previous_timeout = socket.getdefaulttimeout()
+    socket.setdefaulttimeout(25)
+    try:
+        old = read_json(state_path) if state_path.exists() else {}
+        if old.get("status") == "gcm_registration_pending":
+            return _finish_registration(old, state_path)
+        config = _config_from_state(old) or _load_config(None)
+        state = _new_identity(config)
+        state["received_persistent_ids"] = list(old.get("received_persistent_ids", []))[-1000:]
+        atomic_json(state_path, state)
+        return _finish_registration(state, state_path)
+    finally:
+        socket.setdefaulttimeout(previous_timeout)

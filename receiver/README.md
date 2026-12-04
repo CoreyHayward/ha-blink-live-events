@@ -50,6 +50,15 @@ docker compose -f receiver/compose.yaml run --rm -it blink-live-events register-
 
 Open the printed URL in a trusted browser and sign in on Blink's hosted page. Complete verification there, then paste the full callback address into the hidden terminal prompt. The receiver does not ask for or store your Blink password or verification code.
 
+**Without an interactive terminal** (a NAS UI, a remote shell, or automation): split sign-in into two commands. The first prints the URL and keeps the pending sign-in in the private data volume for 15 minutes. The second finishes it with the callback URL, read from stdin:
+
+```sh
+docker compose -f receiver/compose.yaml run --rm blink-live-events register-blink --start
+docker compose -f receiver/compose.yaml run --rm -T blink-live-events register-blink --callback-url -
+```
+
+Paste the callback URL into the second command and press Enter, or pipe it in. `--callback-url <url>` also works, but leaves the URL in your shell history. The code in it is single-use and only works with the private verifier in the data volume.
+
 Start the persistent listener:
 
 ```sh
@@ -72,6 +81,6 @@ Blink doorbell motion currently arrives as `event_type=pir` under `category=medi
 
 ## Current limitations
 
-FCM token renewal and Blink re-association after a token rotation are not automated. The receiver may require FCM and Blink registration again if its independent token is rejected or expires. Blink may also change its app registration or OAuth flows without notice. The implementation has been validated against Blink Android 60.0; check compatibility after Blink app updates.
+When Google rejects the receiver's FCM login, the listener renews its FCM identity, re-associates it with Blink through the stored session, and reconnects without a restart. It exits instead, with the command to run, if Blink needs a new sign-in (`register-blink`) or if the renewed identity is rejected again within 15 minutes. A token that stops receiving pushes without a rejected login is not detected. Blink may also change its app registration or OAuth flows without notice. The implementation has been validated against Blink Android 60.0; check compatibility after Blink app updates.
 
 The receiver does not poll camera media, retrieve clips to detect events, or create camera entities. Existing Blink camera and live-view integrations can continue to run separately.
