@@ -43,6 +43,11 @@ def _optional_payload_string(
 ) -> str | None:
     for key in keys:
         value = payload.get(key)
+        # Blink IDs are numeric. Pushes nested as JSON can carry them as
+        # numbers rather than strings, so accept integers too. bool is an int
+        # subclass and never an ID.
+        if isinstance(value, int) and not isinstance(value, bool):
+            value = str(value)
         if isinstance(value, str) and (value := value.strip()):
             return value[:max_length]
     return None
