@@ -5,7 +5,7 @@ import os
 import sys
 from pathlib import Path
 
-from .blink_account import BlinkAccountError, associate_fcm_token
+from .blink_account import BlinkAccountError, associate_fcm_token, start_sign_in
 from .daemon import listen
 from .fcm_registration import register_fcm
 from .summarize import summarize
@@ -32,7 +32,20 @@ def main() -> int:
         default=None,
         help="optional JSON overrides for the bundled Blink Android Firebase config",
     )
-    commands.add_parser("register-blink", help="sign in through Blink's hosted page and associate this receiver")
+    register_blink_parser = commands.add_parser(
+        "register-blink", help="sign in through Blink's hosted page and associate this receiver"
+    )
+    sign_in_step = register_blink_parser.add_mutually_exclusive_group()
+    sign_in_step.add_argument(
+        "--start",
+        action="store_true",
+        help="print the sign-in URL and exit; finish later with --callback-url (no terminal needed)",
+    )
+    sign_in_step.add_argument(
+        "--callback-url",
+        metavar="URL",
+        help="finish a sign-in begun with --start; use - to read the URL from stdin",
+    )
     listen_parser = commands.add_parser("listen", help="maintain the MCS connection and capture pushes")
     listen_parser.add_argument("--heartbeat-seconds", type=int, default=600)
     commands.add_parser("summarize", help="print captured events without private IDs or raw payloads")
@@ -49,8 +62,25 @@ def main() -> int:
             state_path = register_fcm(firebase_config, args.data_dir)
             print(f"Independent Android FCM identity is ready; private state: {state_path}")
             return 0
+        if args.command == "register-blink" and args.start:
+            url = start_sign_in(args.data_dir)
+            print(
+                "Open this Blink-hosted sign-in URL in a trusted browser and complete "
+                "sign-in and verification there. Your password and verification code "
+                "are entered only on Blink's page."
+            )
+            print(url)
+            print(
+                "Blink then redirects to applinks.blink.com/signin/callback. Copy that "
+                "full address-bar URL within 15 minutes and finish with: "
+                "register-blink --callback-url -  (reads it from stdin)"
+            )
+            return 0
         if args.command == "register-blink":
-            auth_path = associate_fcm_token(args.data_dir)
+            callback_url = args.callback_url
+            if callback_url == "-":
+                callback_url = sys.stdin.readline().strip()
+            auth_path = associate_fcm_token(args.data_dir, callback_url=callback_url)
             print(f"Blink client association completed; private state: {auth_path}")
             return 0
         if args.command == "listen":
