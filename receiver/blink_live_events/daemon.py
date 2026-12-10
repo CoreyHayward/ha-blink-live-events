@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import signal
 import threading
 import time
@@ -9,18 +10,42 @@ from typing import Any
 from ..vendor.fcm_receiver.fcm_client import FCMClient
 from .blink_account import BlinkAccountError, associate_fcm_token
 from .capture import MessageCapture
-from .fcm_registration import RegistrationError, renew_fcm
+from .fcm_registration import (
+    RegistrationError,
+    RENEWAL_FAILED_AT_KEY,
+    RENEWAL_STARTED_AT_KEY,
+    renew_fcm,
+)
 from .ha_delivery import (
     initialize_delivery_checkpoint,
     run_delivery_worker,
     webhook_url_from_environment,
 )
-from .state import read_json
+from .state import atomic_json, read_json
 
 
-# A second rejection this soon after renewing means renewal is not the fix;
-# stop rather than register new identities in a loop.
-RENEWAL_COOLDOWN_SECONDS = 15 * 60
+RENEWAL_RETRY_WINDOW_SECONDS = 15 * 60
+RENEWAL_RETRY_INITIAL_SECONDS = 5
+RENEWAL_RETRY_MAX_SECONDS = 60
+
+
+def _renewal_started_at(state: dict[str, Any]) -> float | None:
+    value = state.get(RENEWAL_STARTED_AT_KEY)
+    if value is None:
+        return None
+    try:
+        timestamp = float(value)
+    except (TypeError, ValueError):
+        raise RuntimeError("FCM renewal state is invalid; run register-fcm") from None
+    if not math.isfinite(timestamp) or timestamp <= 0:
+        raise RuntimeError("FCM renewal state is invalid; run register-fcm")
+    return timestamp
+
+
+def _mark_renewal_failed(fcm_state_path: Path) -> None:
+    state = read_json(fcm_state_path)
+    state[RENEWAL_FAILED_AT_KEY] = time.time()
+    atomic_json(fcm_state_path, state)
 
 
 def _renew_registration(data_dir: Path) -> None:
@@ -47,6 +72,19 @@ def listen(data_dir: Path, heartbeat_seconds: int = 600) -> None:
     fcm_state = read_json(fcm_state_path)
     if fcm_state.get("status") != "ready":
         raise RuntimeError("FCM registration is not ready; run register-fcm first")
+    if fcm_state.get(RENEWAL_FAILED_AT_KEY):
+        raise RuntimeError(
+            "FCM login still fails after automatic renewal; run register-fcm and register-blink"
+        )
+    renewal_started_at = _renewal_started_at(fcm_state)
+    if (
+        renewal_started_at is not None
+        and max(0, time.time() - renewal_started_at) >= RENEWAL_RETRY_WINDOW_SECONDS
+    ):
+        _mark_renewal_failed(fcm_state_path)
+        raise RuntimeError(
+            "FCM login still fails after automatic renewal; run register-fcm and register-blink"
+        )
     auth_state = read_json(auth_state_path)
     if not all(auth_state.get(key) for key in ("tier", "account_id", "client_id")):
         raise RuntimeError("Blink account association is incomplete; run register-blink first")
@@ -56,6 +94,7 @@ def listen(data_dir: Path, heartbeat_seconds: int = 600) -> None:
     capture = MessageCapture(data_dir, on_event=delivery_wake.set if webhook_url else None)
 
     login_failed = threading.Event()
+    connected = threading.Event()
     stop_requested = threading.Event()
     current: dict[str, Any] = {"client": None}
 
@@ -84,6 +123,7 @@ def listen(data_dir: Path, heartbeat_seconds: int = 600) -> None:
 
     def on_status(status: str, _identifier: str) -> None:
         if status == "connected":
+            connected.set()
             print("FCM transport connected; waiting for Blink pushes", flush=True)
         elif status == "login_failed":
             login_failed.set()
@@ -105,29 +145,73 @@ def listen(data_dir: Path, heartbeat_seconds: int = 600) -> None:
         client.on_connection_status = on_status
         current["client"] = client
         login_failed.clear()
+        connected.clear()
         client.start_listening()
 
-    last_renewal: float | None = None
+    retry_attempt = 0
     start_client()
     try:
         while True:
+            if connected.is_set():
+                connected.clear()
+                if renewal_started_at is not None:
+                    state = read_json(fcm_state_path)
+                    state.pop(RENEWAL_STARTED_AT_KEY, None)
+                    state.pop(RENEWAL_FAILED_AT_KEY, None)
+                    atomic_json(fcm_state_path, state)
+                    renewal_started_at = None
+                    retry_attempt = 0
+                continue
             if login_failed.is_set():
                 current["client"].close()
-                if (
-                    last_renewal is not None
-                    and time.monotonic() - last_renewal < RENEWAL_COOLDOWN_SECONDS
-                ):
+                state = read_json(fcm_state_path)
+                if renewal_started_at is None:
+                    renewal_started_at = _renewal_started_at(state)
+                if renewal_started_at is None:
+                    if state.get(RENEWAL_FAILED_AT_KEY):
+                        raise RuntimeError(
+                            "FCM login still fails after automatic renewal; "
+                            "run register-fcm and register-blink"
+                        )
+                    print("Renewing the receiver's FCM identity", flush=True)
+                    try:
+                        _renew_registration(data_dir)
+                    except (RegistrationError, BlinkAccountError) as error:
+                        raise _renewal_failure(error) from None
+                    state = read_json(fcm_state_path)
+                    renewal_started_at = _renewal_started_at(state)
+                    if renewal_started_at is None:
+                        raise RuntimeError("FCM renewal did not save its retry state")
+                    print(
+                        "FCM identity renewed and associated with Blink; retrying the connection",
+                        flush=True,
+                    )
+                age = max(0, time.time() - renewal_started_at)
+                remaining = RENEWAL_RETRY_WINDOW_SECONDS - age
+                if remaining <= 0:
+                    _mark_renewal_failed(fcm_state_path)
                     raise RuntimeError(
-                        "FCM transport login rejected again right after renewal; "
+                        "FCM login still fails after automatic renewal; "
                         "run register-fcm and register-blink"
                     )
-                print("Renewing the receiver's FCM identity", flush=True)
-                try:
-                    _renew_registration(data_dir)
-                except (RegistrationError, BlinkAccountError) as error:
-                    raise _renewal_failure(error) from None
-                last_renewal = time.monotonic()
-                print("FCM identity renewed and associated with Blink; reconnecting", flush=True)
+                delay = min(
+                    RENEWAL_RETRY_INITIAL_SECONDS * (2 ** min(retry_attempt, 10)),
+                    RENEWAL_RETRY_MAX_SECONDS,
+                    remaining,
+                )
+                retry_attempt += 1
+                print(
+                    f"FCM login rejected; retrying the same identity in {int(delay)} seconds",
+                    flush=True,
+                )
+                if stop_requested.wait(delay):
+                    break
+                if max(0, time.time() - renewal_started_at) >= RENEWAL_RETRY_WINDOW_SECONDS:
+                    _mark_renewal_failed(fcm_state_path)
+                    raise RuntimeError(
+                        "FCM login still fails after automatic renewal; "
+                        "run register-fcm and register-blink"
+                    )
                 start_client()
                 continue
             if stop_requested.wait(1):

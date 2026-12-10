@@ -15,7 +15,7 @@ import receiver.blink_live_events.daemon as daemon
 import receiver.blink_live_events.fcm_registration as fcm_registration
 from receiver.blink_live_events.blink_account import BlinkAccountError, associate_fcm_token
 from receiver.blink_live_events.fcm_registration import RegistrationError, renew_fcm
-from receiver.blink_live_events.state import read_json
+from receiver.blink_live_events.state import atomic_json, read_json
 
 
 CONFIG_STATE = {
@@ -65,20 +65,47 @@ class RenewFcmTests(unittest.TestCase):
             self.assertEqual(state["fcm_token"], "new-token")
             self.assertEqual((state["android_id"], state["security_token"]), (11, 22))
             self.assertEqual(state["received_persistent_ids"], ["seen-1", "seen-2"])
+            self.assertGreater(state["renewal_started_at"], 0)
             self.assertEqual(socket.getdefaulttimeout(), before,
                              "the process-wide socket timeout must be restored")
 
     def test_interrupted_renewal_is_finished_not_restarted(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             data_dir = Path(directory)
+            renewal_started_at = fcm_registration.time.time() - 30
             (data_dir / "fcm-state.json").write_text(json.dumps(
-                _ready_state(status="gcm_registration_pending", fcm_token=None)))
+                _ready_state(
+                    status="gcm_registration_pending",
+                    fcm_token=None,
+                    renewal_started_at=renewal_started_at,
+                )))
             with patch.object(fcm_registration, "_create_firebase_installation") as fis, \
                     patch.object(fcm_registration, "send_gcm_register_request",
                                  return_value="resumed-token"):
                 renew_fcm(data_dir)
             fis.assert_not_called()
-            self.assertEqual(read_json(data_dir / "fcm-state.json")["fcm_token"], "resumed-token")
+            state = read_json(data_dir / "fcm-state.json")
+            self.assertEqual(state["fcm_token"], "resumed-token")
+            self.assertEqual(state["renewal_started_at"], renewal_started_at)
+
+    def test_register_fcm_replaces_a_failed_recovery_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            data_dir = Path(directory)
+            (data_dir / "fcm-state.json").write_text(json.dumps(
+                _ready_state(renewal_failed_at=123.0)))
+            with patch.object(fcm_registration, "_create_firebase_installation",
+                              return_value=FIS), \
+                    patch.object(fcm_registration, "send_gcm_checkin_request",
+                                 return_value=(11, 22)), \
+                    patch.object(fcm_registration, "send_gcm_register_request",
+                                 return_value="manual-new-token"):
+                register_path = fcm_registration.register_fcm(None, data_dir)
+
+            state = read_json(register_path)
+            self.assertEqual(state["status"], "ready")
+            self.assertEqual(state["fcm_token"], "manual-new-token")
+            self.assertEqual(state["received_persistent_ids"], ["seen-1", "seen-2"])
+            self.assertNotIn("renewal_failed_at", state)
 
     def test_failed_renewal_raises_and_restores_socket_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -173,44 +200,80 @@ class ListenerRecoveryTests(unittest.TestCase):
             p.stop()
         self.directory.cleanup()
 
+    def _mark_renewed(self, data_dir: Path) -> None:
+        state_path = data_dir / "fcm-state.json"
+        state = read_json(state_path)
+        state["renewal_started_at"] = daemon.time.time()
+        atomic_json(state_path, state)
+
     def test_rejected_login_renews_and_reconnects(self) -> None:
         FakeClient.script = ["login_failed", "connected"]
-        with patch.object(daemon, "renew_fcm") as renew, \
-                patch.object(daemon, "associate_fcm_token") as associate, \
+        with patch.object(daemon, "_renew_registration", side_effect=self._mark_renewed) as renew, \
+                patch.object(daemon, "RENEWAL_RETRY_INITIAL_SECONDS", 0), \
                 redirect_stdout(StringIO()):
             daemon.listen(self.data_dir)
         renew.assert_called_once_with(self.data_dir)
-        self.assertFalse(associate.call_args.kwargs["interactive"])
         self.assertEqual(len(FakeClient.created), 2)
         self.assertTrue(FakeClient.created[0].closed)
+        self.assertNotIn("renewal_started_at", read_json(self.data_dir / "fcm-state.json"))
 
-    def test_second_rejection_right_after_renewal_stops_the_listener(self) -> None:
-        FakeClient.script = ["login_failed", "login_failed"]
-        with patch.object(daemon, "renew_fcm") as renew, \
-                patch.object(daemon, "associate_fcm_token"), \
+    def test_rejected_renewed_identity_retries_the_same_identity(self) -> None:
+        FakeClient.script = ["login_failed", "login_failed", "connected"]
+        with patch.object(daemon, "_renew_registration", side_effect=self._mark_renewed) as renew, \
+                patch.object(daemon, "RENEWAL_RETRY_INITIAL_SECONDS", 0), \
                 redirect_stdout(StringIO()):
-            with self.assertRaisesRegex(RuntimeError, "again right after renewal"):
-                daemon.listen(self.data_dir)
+            daemon.listen(self.data_dir)
         renew.assert_called_once()
+        self.assertEqual(len(FakeClient.created), 3)
+        self.assertNotIn("renewal_started_at", read_json(self.data_dir / "fcm-state.json"))
+
+    def test_restart_with_recent_renewal_retries_without_registering_again(self) -> None:
+        state_path = self.data_dir / "fcm-state.json"
+        state = read_json(state_path)
+        state["renewal_started_at"] = daemon.time.time() - 30
+        atomic_json(state_path, state)
+        FakeClient.script = ["login_failed", "connected"]
+        with patch.object(daemon, "_renew_registration") as renew, \
+                patch.object(daemon, "RENEWAL_RETRY_INITIAL_SECONDS", 0), \
+                redirect_stdout(StringIO()):
+            daemon.listen(self.data_dir)
+        renew.assert_not_called()
+        self.assertEqual(len(FakeClient.created), 2)
+        self.assertNotIn("renewal_started_at", read_json(state_path))
+
+    def test_expired_renewal_window_stops_without_registering_another_identity(self) -> None:
+        state_path = self.data_dir / "fcm-state.json"
+        state = read_json(state_path)
+        state["renewal_started_at"] = (
+            daemon.time.time() - daemon.RENEWAL_RETRY_WINDOW_SECONDS - 1
+        )
+        atomic_json(state_path, state)
+        with patch.object(daemon, "_renew_registration") as renew, \
+                redirect_stdout(StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "after automatic renewal"):
+                daemon.listen(self.data_dir)
+        renew.assert_not_called()
+        self.assertTrue(read_json(state_path).get("renewal_failed_at"))
+        self.assertEqual(FakeClient.created, [])
 
     def test_renewal_that_needs_a_new_sign_in_says_so(self) -> None:
         FakeClient.script = ["login_failed"]
-        with patch.object(daemon, "renew_fcm"), \
-                patch.object(daemon, "associate_fcm_token",
-                             side_effect=BlinkAccountError("oauth", "sign_in_required")), \
+        def needs_sign_in(data_dir: Path) -> None:
+            self._mark_renewed(data_dir)
+            raise BlinkAccountError("oauth", "sign_in_required")
+
+        with patch.object(daemon, "_renew_registration", side_effect=needs_sign_in), \
                 redirect_stdout(StringIO()):
             with self.assertRaisesRegex(RuntimeError, "run register-blink"):
                 daemon.listen(self.data_dir)
 
     def test_failed_fcm_renewal_stops_with_the_reason(self) -> None:
         FakeClient.script = ["login_failed"]
-        with patch.object(daemon, "renew_fcm",
+        with patch.object(daemon, "_renew_registration",
                           side_effect=RegistrationError("android_checkin", "network_error")), \
-                patch.object(daemon, "associate_fcm_token") as associate, \
                 redirect_stdout(StringIO()):
             with self.assertRaisesRegex(RuntimeError, "android_checkin: network_error"):
                 daemon.listen(self.data_dir)
-        associate.assert_not_called()
 
 
 if __name__ == "__main__":

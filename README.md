@@ -220,7 +220,7 @@ For a complete example from my setup, see [`examples/automation-notify-with-snap
 - The HA webhook URL is a secret. HA registers it as local-only; keep the URL and `.env` private and rotate it if exposed.
 - Receiver state in the Docker volume includes FCM and Blink session tokens plus private raw-message captures. Protect host backups of that volume.
 - The integration and receiver do not send notifications by default.
-- If Google rejects the receiver's FCM login, the listener registers a new FCM identity and re-associates it with Blink using the stored Blink session, then reconnects. It stops, asking you to run `register-blink`, only if Blink needs a new sign-in, or if the new identity is rejected again within 15 minutes. A token that stops receiving pushes without a rejected login is not detected.
+- If Google rejects the receiver's FCM login, the listener registers a new FCM identity and re-associates it with Blink using the stored session. It retries that same identity with backoff for up to 15 minutes, keeping the retry window in persistent state so Docker restarts do not create more identities. If it still cannot connect, run `register-fcm` and `register-blink`. A token that stops receiving pushes without a rejected login is not detected.
 - Blink's app registration and OAuth flow may change. The receiver currently follows the Blink Android 60.0 protocol and needs revalidation after app updates.
 - This project receives doorbell and motion events only. It does not provide camera streams or clips; use a separate camera/live-view integration for those.
 

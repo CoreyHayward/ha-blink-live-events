@@ -30,6 +30,8 @@ APP_VERSION_NAME = "60.0"
 APP_VERSION_CODE = 29834864
 FIS_URL = "https://firebaseinstallations.googleapis.com/v1"
 STATE_NAME = "fcm-state.json"
+RENEWAL_STARTED_AT_KEY = "renewal_started_at"
+RENEWAL_FAILED_AT_KEY = "renewal_failed_at"
 DEFAULT_FIREBASE_CONFIG = (
     Path(__file__).resolve().parent.parent / "firebase-config.default.json"
 )
@@ -209,7 +211,15 @@ def register_fcm(firebase_config: Path | None, data_dir: Path) -> Path:
     if state_path.exists():
         state = read_json(state_path)
         if state.get("status") == "ready":
-            return state_path
+            if not state.get(RENEWAL_FAILED_AT_KEY):
+                return state_path
+            config = _config_from_state(state) or _load_config(firebase_config)
+            replacement = _new_identity(config)
+            replacement["received_persistent_ids"] = list(
+                state.get("received_persistent_ids", [])
+            )[-1000:]
+            state = replacement
+            atomic_json(state_path, state)
         if (
             not state.get("status")
             and state.get("fcm_token")
@@ -262,10 +272,14 @@ def renew_fcm(data_dir: Path) -> Path:
     try:
         old = read_json(state_path) if state_path.exists() else {}
         if old.get("status") == "gcm_registration_pending":
+            old.setdefault(RENEWAL_STARTED_AT_KEY, time.time())
+            old.pop(RENEWAL_FAILED_AT_KEY, None)
+            atomic_json(state_path, old)
             return _finish_registration(old, state_path)
         config = _config_from_state(old) or _load_config(None)
         state = _new_identity(config)
         state["received_persistent_ids"] = list(old.get("received_persistent_ids", []))[-1000:]
+        state[RENEWAL_STARTED_AT_KEY] = time.time()
         atomic_json(state_path, state)
         return _finish_registration(state, state_path)
     finally:

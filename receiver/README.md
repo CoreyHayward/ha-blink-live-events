@@ -81,6 +81,6 @@ Blink doorbell motion currently arrives as `event_type=pir` under `category=medi
 
 ## Current limitations
 
-When Google rejects the receiver's FCM login, the listener renews its FCM identity, re-associates it with Blink through the stored session, and reconnects without a restart. It exits instead, with the command to run, if Blink needs a new sign-in (`register-blink`) or if the renewed identity is rejected again within 15 minutes. A token that stops receiving pushes without a rejected login is not detected. Blink may also change its app registration or OAuth flows without notice. The implementation has been validated against Blink Android 60.0; check compatibility after Blink app updates.
+When Google rejects the receiver's FCM login, the listener renews its FCM identity and re-associates it with Blink through the stored session. It retries that same identity with backoff for up to 15 minutes. The retry window is saved in private state, so Docker restarts do not create additional identities. If it still cannot connect, run `register-fcm` and `register-blink`. A token that stops receiving pushes without a rejected login is not detected. Blink may also change its app registration or OAuth flows without notice. The implementation has been validated against Blink Android 60.0; check compatibility after Blink app updates.
 
 The receiver does not poll camera media, retrieve clips to detect events, or create camera entities. Existing Blink camera and live-view integrations can continue to run separately.
