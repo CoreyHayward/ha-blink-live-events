@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import signal
 import socket
 import tempfile
 import unittest
@@ -274,6 +275,210 @@ class ListenerRecoveryTests(unittest.TestCase):
                 redirect_stdout(StringIO()):
             with self.assertRaisesRegex(RuntimeError, "android_checkin: network_error"):
                 daemon.listen(self.data_dir)
+
+    def test_listener_restores_the_signal_handlers(self) -> None:
+        FakeClient.script = ["connected"]
+        before = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
+        with redirect_stdout(StringIO()):
+            daemon.listen(self.data_dir)
+        restored = {call.args[0]: call.args[1] for call in daemon.signal.signal.call_args_list[-2:]}
+        self.assertEqual(restored, before)
+
+    def test_handlers_are_not_left_behind_when_setup_fails(self) -> None:
+        with patch.object(daemon, "webhook_url_from_environment", return_value="http://ha/api/webhook/x"), \
+                patch.object(daemon, "initialize_delivery_checkpoint", side_effect=OSError("disk")), \
+                redirect_stdout(StringIO()):
+            with self.assertRaises(OSError):
+                daemon.listen(self.data_dir)
+        daemon.signal.signal.assert_not_called()
+
+    def test_setup_errors_say_what_to_redo(self) -> None:
+        FakeClient.script = ["login_failed"]
+        with patch.object(daemon, "_renew_registration",
+                          side_effect=RegistrationError("android_checkin", "network_error")), \
+                redirect_stdout(StringIO()):
+            with self.assertRaises(daemon.SetupRequired) as raised:
+                daemon.listen(self.data_dir)
+        self.assertEqual(raised.exception.needs, {"fcm", "blink"})
+
+    def test_missing_sign_in_asks_only_for_blink(self) -> None:
+        (self.data_dir / "blink-auth.json").unlink()
+        with redirect_stdout(StringIO()):
+            with self.assertRaisesRegex(daemon.SetupRequired, "run register-blink") as raised:
+                daemon.listen(self.data_dir)
+        self.assertEqual(raised.exception.needs, {"blink"})
+
+
+class RunTests(unittest.TestCase):
+    """daemon.run does the standalone setup steps itself."""
+
+    def setUp(self) -> None:
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.data_dir = Path(self.directory.name)
+        self.listen_results: list[Exception | None] = []
+        self.associate_errors: list[Exception] = []
+        self.blink_token: str | None = None
+        self.sign_ins = 0
+        self.listening = 0
+        self.tokens = iter(f"token-{n}" for n in range(1, 100))
+        for target, replacement in (
+            ("register_fcm", self._register_fcm),
+            ("renew_fcm", self._renew_fcm),
+            ("associate_fcm_token", self._associate),
+            ("listen", self._listen),
+        ):
+            mocked = patch.object(daemon, target, side_effect=replacement)
+            setattr(self, target, mocked.start())
+            self.addCleanup(mocked.stop)
+        redirect = redirect_stdout(StringIO())
+        redirect.__enter__()
+        self.addCleanup(redirect.__exit__, None, None, None)
+
+    def _fcm_state(self) -> dict[str, Any]:
+        return read_json(self.data_dir / "fcm-state.json")
+
+    def _write_fcm(self, **extra: Any) -> None:
+        state = _ready_state(fcm_token=next(self.tokens))
+        state.update(extra)
+        atomic_json(self.data_dir / "fcm-state.json", state)
+
+    def _register_fcm(self, _config: Any, data_dir: Path) -> Path:
+        path = data_dir / "fcm-state.json"
+        if not path.exists() or self._fcm_state().get("renewal_failed_at"):
+            self._write_fcm()
+        return path
+
+    def _renew_fcm(self, data_dir: Path) -> Path:
+        self._write_fcm(renewal_started_at=daemon.time.time())
+        return data_dir / "fcm-state.json"
+
+    def _associate(self, data_dir: Path, callback_url: str | None = None,
+                   interactive: bool = True) -> Path:
+        auth_path = data_dir / "blink-auth.json"
+        if self.associate_errors:
+            raise self.associate_errors.pop(0)
+        if callback_url is None and not auth_path.exists():
+            raise BlinkAccountError("oauth", "sign_in_required")
+        self.blink_token = self._fcm_state()["fcm_token"]
+        auth_path.write_text(json.dumps({"tier": "t", "account_id": "1", "client_id": "2",
+                                         "associated_fcm_token": self.blink_token}))
+        return auth_path
+
+    def _listen(self, _data_dir: Path, _heartbeat_seconds: int) -> None:
+        # Blink must be sending to the identity the listener uses.
+        self.assertEqual(self.blink_token, self._fcm_state()["fcm_token"])
+        result = self.listen_results.pop(0) if self.listen_results else None
+        if result is not None:
+            raise result
+
+    def _sign_in(self, data_dir: Path) -> None:
+        self.sign_ins += 1
+        self._associate(data_dir, callback_url="https://applinks.blink.com/signin/callback?code=x")
+
+    def _on_listening(self) -> None:
+        self.listening += 1
+
+    def _run(self) -> None:
+        daemon.run(self.data_dir, self._sign_in, on_listening=self._on_listening)
+
+    def _signed_in(self) -> None:
+        self._write_fcm()
+        self._associate(self.data_dir, callback_url="x")
+        self.associate_fcm_token.reset_mock()
+
+    def test_first_start_registers_signs_in_and_listens(self) -> None:
+        self._run()
+        self.register_fcm.assert_called()
+        self.renew_fcm.assert_not_called()
+        self.assertEqual(self.sign_ins, 1)
+        self.assertEqual(self.listening, 1)
+
+    def test_signed_in_receiver_just_listens(self) -> None:
+        self._signed_in()
+        self._run()
+        self.assertEqual(self.sign_ins, 0)
+        self.associate_fcm_token.assert_not_called()
+        self.listen.assert_called_once_with(self.data_dir, 600)
+
+    def test_session_without_a_recorded_token_is_pointed_at_the_identity(self) -> None:
+        self._write_fcm()
+        (self.data_dir / "blink-auth.json").write_text(json.dumps(
+            {"tier": "t", "account_id": "1", "client_id": "2"}))
+        self._run()
+        self.associate_fcm_token.assert_called_once_with(self.data_dir, interactive=False)
+        self.assertEqual(self.sign_ins, 0)
+
+    def test_failed_association_is_retried_before_listening(self) -> None:
+        self._signed_in()
+        self._write_fcm(renewal_started_at=daemon.time.time())  # renewed, not associated
+        self.associate_errors = [BlinkAccountError("network", "request_failed")]
+        with self.assertRaisesRegex(BlinkAccountError, "request_failed"):
+            self._run()
+        self.listen.assert_not_called()
+
+        self._run()
+        self.listen.assert_called_once()
+
+    def test_session_that_needs_a_sign_in_asks_for_one(self) -> None:
+        self._signed_in()
+        self._write_fcm()
+        self.associate_errors = [BlinkAccountError("oauth", "sign_in_required")]
+        self._run()
+        self.assertEqual(self.sign_ins, 1)
+        self.listen.assert_called_once()
+
+    def test_rejected_identity_is_retried_then_replaced_then_raised(self) -> None:
+        self._signed_in()
+        error = daemon.SetupRequired("run register-fcm and register-blink", {"fcm", "blink"})
+        self.listen_results = [error, error, error]
+        with self.assertRaises(daemon.SetupRequired):
+            self._run()
+        self.assertEqual(self.listen.call_count, 3)
+        self.renew_fcm.assert_called_once_with(self.data_dir)
+        self.assertEqual(self.sign_ins, 0)
+
+    def test_no_new_identity_soon_after_a_renewed_one_was_rejected(self) -> None:
+        self._signed_in()
+        self._write_fcm(renewal_failed_at=daemon.time.time() - 60)
+        with self.assertRaisesRegex(daemon.SetupRequired, "registered after .* UTC"):
+            self._run()
+        self.register_fcm.assert_not_called()
+        self.listen.assert_not_called()
+
+    def test_a_renewed_identity_gets_a_full_window_after_downtime(self) -> None:
+        self._signed_in()
+        stale = daemon.time.time() - daemon.RENEWAL_RETRY_WINDOW_SECONDS - 60
+        self._write_fcm(renewal_started_at=stale)
+        self.associate_fcm_token.reset_mock()
+        self._run()
+        self.assertGreater(self._fcm_state()["renewal_started_at"], stale + 60)
+        self.listen.assert_called_once()
+
+    def test_a_new_identity_after_the_cooldown(self) -> None:
+        self._signed_in()
+        self._write_fcm(renewal_failed_at=daemon.time.time() - daemon.RENEWAL_COOLDOWN_SECONDS - 1)
+        self._run()
+        self.associate_fcm_token.assert_called_once_with(self.data_dir, interactive=False)
+        self.listen.assert_called_once()
+
+    def test_blink_sign_in_is_asked_for_only_when_blink_needs_it(self) -> None:
+        self._signed_in()
+        self.listen_results = [daemon.SetupRequired("run register-blink", {"blink"})]
+        self._run()
+        self.renew_fcm.assert_not_called()
+        self.assertEqual(self.sign_ins, 1)
+        self.assertEqual(self.listening, 2)
+
+    def test_unfinished_sign_in_is_an_error(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "did not complete"):
+            daemon.run(self.data_dir, lambda data_dir: None)
+        self.listen.assert_not_called()
+
+    def test_sign_in_restarts_a_pending_renewal_window(self) -> None:
+        self._write_fcm(renewal_started_at=1.0)
+        self._run()
+        self.assertGreater(self._fcm_state()["renewal_started_at"], daemon.time.time() - 60)
 
 
 if __name__ == "__main__":

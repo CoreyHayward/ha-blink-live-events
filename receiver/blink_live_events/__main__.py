@@ -6,13 +6,21 @@ import sys
 from pathlib import Path
 
 from .blink_account import BlinkAccountError, associate_fcm_token, start_sign_in
-from .daemon import listen
+from .daemon import BLINK, SetupRequired, listen, run
 from .fcm_registration import register_fcm
 from .summarize import summarize
 
 
 def _default_data_dir() -> Path:
     return Path(os.environ.get("BLINK_LIVE_EVENTS_DATA_DIR", "/data"))
+
+
+def _terminal_sign_in(data_dir: Path) -> None:
+    if not sys.stdin.isatty():
+        raise SetupRequired(
+            "Blink needs a new sign-in; run register-blink, or run this command with -it", {BLINK}
+        )
+    associate_fcm_token(data_dir)
 
 
 def main() -> int:
@@ -48,6 +56,11 @@ def main() -> int:
     )
     listen_parser = commands.add_parser("listen", help="maintain the MCS connection and capture pushes")
     listen_parser.add_argument("--heartbeat-seconds", type=int, default=600)
+    run_parser = commands.add_parser(
+        "run",
+        help="register and listen, replacing a rejected FCM identity without a sign-in where Blink allows",
+    )
+    run_parser.add_argument("--heartbeat-seconds", type=int, default=600)
     commands.add_parser("summarize", help="print captured events without private IDs or raw payloads")
 
     args = parser.parse_args()
@@ -88,11 +101,16 @@ def main() -> int:
                 parser.error("--heartbeat-seconds must be at least 60")
             listen(args.data_dir, args.heartbeat_seconds)
             return 0
+        if args.command == "run":
+            if args.heartbeat_seconds < 60:
+                parser.error("--heartbeat-seconds must be at least 60")
+            run(args.data_dir, _terminal_sign_in, args.heartbeat_seconds)
+            return 0
         if args.command == "summarize":
             summarize(args.data_dir)
             return 0
         return 2
-    except BlinkAccountError as error:
+    except (BlinkAccountError, SetupRequired) as error:
         print(f"Blink Live Events: {error}", file=sys.stderr)
         return 1
 

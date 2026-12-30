@@ -167,12 +167,14 @@ class HostedOAuthTests(unittest.TestCase):
                 ],
             ) as request:
                 associate_fcm_token(data_dir)
+            associated = blink_account.associated_fcm_token(data_dir)
 
         update_call = request.call_args_list[1]
         self.assertEqual(
             update_call.args[1],
             "https://rest-test-tier.immedia-semi.com/clients/456/update",
         )
+        self.assertEqual(associated, "test-fcm-token")
         self.assertEqual(update_call.kwargs["body"]["notification_key"], "test-fcm-token")
         self.assertEqual(update_call.kwargs["headers"]["Client-Id"], "456")
 

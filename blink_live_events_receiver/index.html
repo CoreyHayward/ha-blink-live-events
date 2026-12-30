@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blink Live Events Receiver</title>
+<style>
+  :root { color-scheme: light dark; --accent: #03a9f4; --muted: #777; --ok: #2e7d32; --bad: #c62828; }
+  body { font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; margin: 0; padding: 24px; }
+  main { max-width: 620px; margin: 0 auto; }
+  h1 { font-size: 22px; font-weight: 500; margin: 0 0 16px; }
+  .card { border: 1px solid color-mix(in srgb, currentColor 18%, transparent); border-radius: 12px; padding: 20px; margin-bottom: 16px; }
+  .status { display: flex; gap: 10px; align-items: center; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
+  .dot.ok { background: var(--ok); } .dot.bad { background: var(--bad); }
+  ol { padding-left: 20px; margin: 0; } li { margin-bottom: 14px; } li:last-child { margin-bottom: 0; }
+  .button { display: inline-block; background: var(--accent); color: #fff; border: 0; cursor: pointer; font: inherit; border-radius: 8px; padding: 8px 16px; margin: 6px 0; font-weight: 500; }
+  input { width: 100%; box-sizing: border-box; font: inherit; padding: 9px 11px; border-radius: 8px; margin-top: 6px;
+          border: 1px solid color-mix(in srgb, currentColor 30%, transparent); background: transparent; color: inherit; }
+  .hint { color: var(--muted); font-size: 13px; }
+  #message { margin-top: 10px; } #message.bad { color: var(--bad); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Blink Live Events Receiver</h1>
+
+  <div class="card status">
+    <span id="dot" class="dot"></span>
+    <span id="status">Checking…</span>
+  </div>
+
+  <div id="sign-in" class="card" hidden>
+    <ol>
+      <li>
+        <button id="start" class="button" type="button">Sign in to Blink</button>
+        <span id="fallback" hidden>If no tab opened, <a id="blink-link" href="#" target="_blank" rel="noopener">open Blink's sign-in page</a>.</span><br>
+        <span class="hint">Blink's own page opens in a new tab. Your password and verification code are entered only there.
+        Use a computer: on a phone with the Blink app installed, the last step opens the app instead.</span>
+      </li>
+      <li>
+        After signing in, Blink sends you to an <code>applinks.blink.com/signin/callback?…</code> address. The page may not
+        load; that is expected. Copy the full address from the address bar and paste it here:
+        <input id="callback" type="url" autocomplete="off" spellcheck="false"
+               placeholder="https://applinks.blink.com/signin/callback?…">
+        <div id="message"></div>
+      </li>
+    </ol>
+  </div>
+</main>
+<script>
+  const STATUS = {
+    starting: ["", "Starting…"],
+    error: ["bad", "The receiver hit an error and will retry."],
+    sign_in_needed: ["bad", "Not signed in to Blink. Blink events are not being received."],
+    running: ["ok", "Signed in to Blink. The receiver is running and forwards events to Home Assistant."],
+  };
+  const dot = document.getElementById("dot");
+  const statusText = document.getElementById("status");
+  const signIn = document.getElementById("sign-in");
+  const callback = document.getElementById("callback");
+  const message = document.getElementById("message");
+  const CALLBACK = /^https:\/\/applinks\.blink\.com\/signin\/callback\?\S+$/;
+  let busy = false;
+
+  function show(status, detail) {
+    const [cls, text] = STATUS[status] || ["bad", "Unknown state."];
+    dot.className = "dot " + cls;
+    statusText.textContent = detail ? text + " " + detail : text;
+    signIn.hidden = status !== "sign_in_needed";
+  }
+
+  async function post(path, value) {
+    const response = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(value),
+    });
+    return [response.ok, await response.json()];
+  }
+
+  // Blink's page must open straight from the browser, not through Home
+  // Assistant: a new tab (or the Companion app's external browser) may not
+  // carry the Ingress session.
+  document.getElementById("start").addEventListener("click", async () => {
+    const tab = window.open("", "_blank");
+    message.className = "";
+    message.textContent = "";
+    try {
+      const [ok, result] = await post("sign-in", {});
+      if (!ok) throw new Error(result.error);
+      document.getElementById("blink-link").href = result.url;
+      document.getElementById("fallback").hidden = false;
+      if (tab) { tab.opener = null; tab.location = result.url; }
+    } catch (error) {
+      if (tab) tab.close();
+      message.className = "bad";
+      message.textContent = error.message || "Cannot reach the app.";
+    }
+  });
+
+  async function refresh() {
+    try {
+      const response = await fetch("status", { cache: "no-store" });
+      const result = await response.json();
+      show(result.status, result.detail);
+    } catch (error) {
+      dot.className = "dot bad";
+      statusText.textContent = "Cannot reach the app.";
+    }
+  }
+
+  async function finish() {
+    const value = callback.value.trim();
+    if (busy || !CALLBACK.test(value)) {
+      if (value && !CALLBACK.test(value)) {
+        message.className = "bad";
+        message.textContent = "That is not the applinks.blink.com/signin/callback address.";
+      }
+      return;
+    }
+    busy = true;
+    message.className = "";
+    message.textContent = "Finishing sign-in…";
+    try {
+      const [ok, result] = await post("finish", { callback_url: value });
+      if (ok) {
+        callback.value = "";
+        message.textContent = "";
+        show(result.status);
+      } else {
+        message.className = "bad";
+        message.textContent = result.error;
+      }
+    } catch (error) {
+      message.className = "bad";
+      message.textContent = "Cannot reach the app.";
+    } finally {
+      busy = false;
+    }
+    // The field may have changed while the request was running.
+    if (callback.value.trim() !== value && CALLBACK.test(callback.value.trim())) finish();
+  }
+
+  callback.addEventListener("input", finish);
+  callback.addEventListener("keydown", (event) => { if (event.key === "Enter") finish(); });
+  refresh();
+  setInterval(refresh, 5000);
+</script>
+</body>
+</html>

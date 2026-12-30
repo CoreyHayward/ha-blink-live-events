@@ -1,0 +1,17 @@
+name: Blink Live Events Receiver
+version: "0.2.0"
+slug: blink_live_events_receiver
+description: Forwards Blink doorbell presses and motion to the Blink Live Events integration as soon as Blink pushes them.
+url: https://github.com/CoreyHayward/ha-blink-live-events
+arch:
+  - amd64
+  - aarch64
+homeassistant: "2026.10.0"
+homeassistant_api: true
+ingress: true
+ingress_port: 8099
+panel_icon: mdi:doorbell-video
+options:
+  webhook_url: null
+schema:
+  webhook_url: password

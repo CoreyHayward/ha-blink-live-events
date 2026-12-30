@@ -92,6 +92,24 @@ jobs:
               raise SystemExit("Could not update the manifest version")
           manifest_path.write_text(updated_text, encoding="utf-8")
 
+          # The Home Assistant app runs the receiver image of the same release.
+          for path, pattern, replacement in (
+              (
+                  Path("blink_live_events_receiver/config.yaml"),
+                  r'^version: "[^"]+"$',
+                  f'version: "{version}"',
+              ),
+              (
+                  Path("blink_live_events_receiver/Dockerfile"),
+                  r"^(FROM ghcr\.io/coreyhayward/ha-blink-live-events):\S+$",
+                  rf"\g<1>:v{version}",
+              ),
+          ):
+              text, count = re.subn(pattern, replacement, path.read_text(encoding="utf-8"), count=1, flags=re.M)
+              if count != 1:
+                  raise SystemExit(f"Could not update the version in {path}")
+              path.write_text(text, encoding="utf-8")
+
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               output.write(f"version={version}\n")
               output.write(f"tag=v{version}\n")
@@ -107,6 +125,7 @@ jobs:
         run: |
           python -m pip install -r receiver/requirements.txt
           python -m unittest discover -s receiver/tests -v
+          python -m unittest discover -s blink_live_events_receiver/tests -v
 
       - name: Set up Python for Home Assistant tests
         uses: actions/setup-python@v7
@@ -126,21 +145,37 @@ jobs:
         with:
           category: integration
 
-      - name: Commit manifest version to main
+      - name: Commit release version
+        id: commit
         env:
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: |
+          echo "base=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add custom_components/blink_live_events/manifest.json
+          git add custom_components/blink_live_events/manifest.json \
+            blink_live_events_receiver/config.yaml \
+            blink_live_events_receiver/Dockerfile
           if ! git diff --cached --quiet; then
             git commit -m "chore: prepare release ${RELEASE_TAG}"
-            git push origin HEAD:main
           fi
 
       - name: Capture release commit
         id: release_commit
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # Checked before anything is published: the release commit is pushed
+      # only after the image, and a push rejected then would leave images
+      # for a commit that never reaches main.
+      - name: Make sure main has not moved
+        env:
+          RELEASE_BASE: ${{ steps.commit.outputs.base }}
+        run: |
+          git fetch origin main
+          if [ "$(git rev-parse origin/main)" != "$RELEASE_BASE" ]; then
+            echo "main moved while the release was being prepared; run the release again" >&2
+            exit 1
+          fi
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
@@ -166,6 +201,11 @@ jobs:
             ghcr.io/coreyhayward/ha-blink-live-events:${{ steps.version.outputs.tag }}
             ghcr.io/coreyhayward/ha-blink-live-events:latest
             ghcr.io/coreyhayward/ha-blink-live-events:sha-${{ steps.release_commit.outputs.sha }}
+
+      # Pushed only after the versioned image exists: the Home Assistant app
+      # builds FROM that tag as soon as Supervisor sees the new version.
+      - name: Push release commit to main
+        run: git push origin HEAD:main
 
       - name: Create GitHub release
         env:

@@ -1,0 +1,6 @@
+configuration:
+  webhook_url:
+    name: Receiver URL
+    description: >-
+      The private URL from the Blink Live Events integration
+      (Configure → View receiver URL).

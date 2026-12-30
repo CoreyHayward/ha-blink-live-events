@@ -29,6 +29,7 @@ OAUTH_SCOPE = "client"
 OAUTH_AUTH_APP_VERSION = "Version 60.0"
 OAUTH_LOGIN_TTL_SECONDS = 15 * 60
 AUTH_STATE_NAME = "blink-auth.json"
+ASSOCIATED_TOKEN_KEY = "associated_fcm_token"
 PENDING_SIGN_IN_NAME = "blink-sign-in-pending.json"
 
 
@@ -362,6 +363,28 @@ def _discover_account(state: dict[str, Any], data_dir: Path) -> dict[str, Any]:
     return state
 
 
+def is_signed_in(data_dir: Path) -> bool:
+    """Whether a Blink session and client association are stored."""
+    try:
+        state = read_json(data_dir / AUTH_STATE_NAME)
+    except (OSError, ValueError):
+        return False
+    return all(state.get(key) for key in ("tier", "account_id", "client_id"))
+
+
+def associated_fcm_token(data_dir: Path) -> str | None:
+    """The FCM token Blink was last pointed at, if this receiver recorded it."""
+    try:
+        return read_json(data_dir / AUTH_STATE_NAME).get(ASSOCIATED_TOKEN_KEY)
+    except (OSError, ValueError):
+        return None
+
+
+def forget_sign_in(data_dir: Path) -> None:
+    """Drop a Blink session that can no longer be refreshed."""
+    (data_dir / AUTH_STATE_NAME).unlink(missing_ok=True)
+
+
 def _ready_fcm_state(data_dir: Path) -> dict[str, Any]:
     fcm_path = data_dir / "fcm-state.json"
     fcm_state = read_json(fcm_path) if fcm_path.exists() else {}
@@ -422,6 +445,7 @@ def associate_fcm_token(
     )
     if status < 200 or status >= 300:
         raise BlinkAccountError("client_update", f"http_{status}")
+    auth_state[ASSOCIATED_TOKEN_KEY] = fcm_state["fcm_token"]
     atomic_json(auth_path, auth_state)
     return auth_path
 

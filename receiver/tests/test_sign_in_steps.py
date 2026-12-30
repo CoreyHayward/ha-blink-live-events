@@ -168,6 +168,19 @@ class CommandLineTests(unittest.TestCase):
                 self.assertEqual(cli.main(), 0)
             self.assertEqual(associate.call_args.kwargs["callback_url"], _callback("s"))
 
+    def test_run_without_a_terminal_says_to_sign_in(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            _ready_fcm(Path(directory))
+            stderr = StringIO()
+            with patch("sys.argv", ["prog", "--data-dir", directory, "run"]), \
+                    patch("sys.stdin", StringIO()), \
+                    patch("sys.stderr", stderr), \
+                    patch.object(cli, "associate_fcm_token") as associate, \
+                    redirect_stdout(StringIO()):
+                self.assertEqual(cli.main(), 1)
+            associate.assert_not_called()
+            self.assertIn("run register-blink", stderr.getvalue())
+
     def test_start_and_callback_url_are_exclusive(self) -> None:
         with patch("sys.argv", ["prog", "register-blink", "--start", "--callback-url", "x"]), \
                 patch("sys.stderr", StringIO()):
