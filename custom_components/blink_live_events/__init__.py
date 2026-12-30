@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 
 from aiohttp import web
 from homeassistant.components import webhook
@@ -21,6 +22,8 @@ from .const import (
     SIGNAL_CAMERA_EVENT,
 )
 from .event_data import normalize_event
+
+_LOGGER = logging.getLogger(__name__)
 
 # The main entry owns the webhook and the two combined event entities.
 # Each added camera has its own entry, device and entities.
@@ -80,12 +83,16 @@ def _async_route_to_camera(hass: HomeAssistant, event_data: dict) -> None:
             data=data,
             title=data["name"] if renamed else entry.title,
         )
-        if renamed:
+        if renamed or is_doorbell:
             dev_reg = dr.async_get(hass)
             if device := dev_reg.async_get_device_by_identifier(
                 (DOMAIN, camera_id), entry.entry_id
             ):
-                dev_reg.async_update_device(device.id, name=data["name"])
+                dev_reg.async_update_device(
+                    device.id,
+                    name=data["name"],
+                    model="Video Doorbell" if data.get("is_doorbell") else "Camera",
+                )
 
     async_dispatcher_send(hass, f"{SIGNAL_CAMERA_EVENT}_{camera_id}", event_data)
 
@@ -113,8 +120,12 @@ async def _async_handle_webhook(
             text="Unsupported or invalid Blink event",
         )
 
-    _async_route_to_camera(hass, event_data)
+    # Keep the existing event contract independent of optional discovery.
     hass.bus.async_fire(EVENT_TYPE, event_data)
+    try:
+        _async_route_to_camera(hass, event_data)
+    except Exception:
+        _LOGGER.exception("Failed to route Blink event to its camera")
     return web.Response(status=web.HTTPNoContent.status_code)
 
 

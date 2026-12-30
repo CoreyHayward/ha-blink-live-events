@@ -55,11 +55,33 @@ The model identifiers come from Blink's app protocol. Testing covers only the li
 
 - `event.blink_live_events_doorbell` for doorbell presses.
 - `event.blink_live_events_camera_motion` for camera motion.
+- Optional per-camera devices, event entities and auto-resetting binary sensors discovered from incoming pushes.
 - The `blink_live_events_event` HA event with a sanitized, documented event payload.
 - A private, local-only HA webhook endpoint generated during integration setup.
 - A standalone Docker Compose receiver for Linux hosts, including ARM64 systems such as Raspberry Pi.
 
 The integration does not install notification automations or require Companion app services. It does not change the official Blink integration, camera entities, or live-view proxies.
+
+### Optional per-camera discovery
+
+After setup, trigger motion on a camera or press a doorbell. Home Assistant offers
+the camera under **Settings → Devices & services → Discovered** once a push with
+its camera ID arrives. Add the device or choose Ignore; no extra receiver or
+webhook is needed. Cameras without an observed push containing an ID cannot be
+discovered yet.
+
+Each added camera has a motion event and motion binary sensor. Doorbells also
+get a doorbell event and pulse binary sensor once a button press is observed.
+The binary sensors turn on when their matching push arrives and turn off 15
+seconds after the most recent matching push. This is a synthetic activity
+indicator, not a continuous measurement of motion or occupancy. Use the event
+entities when every individual press or motion notification matters.
+
+The first push that discovers an unconfigured camera still reaches the existing
+combined entities and event bus; individual camera entities receive subsequent
+pushes after you add the camera. Ignoring a camera skips its individual entities
+only, not the existing combined entities or bus. Existing automations continue
+to work without any changes.
 
 ## How it works
 

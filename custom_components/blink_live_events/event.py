@@ -128,13 +128,20 @@ class BlinkCameraEventEntity(EventEntity):
         )
 
     pending: dict[str, Any] | None = None
+    ready = False
 
     async def async_added_to_hass(self) -> None:
         """Deliver an event that arrived while the entity was being added."""
         await super().async_added_to_hass()
+        self.ready = True
         if self.pending is not None:
             self.handle_push(self.pending)
             self.pending = None
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Stop writing state when the entity is removed."""
+        self.ready = False
+        await super().async_will_remove_from_hass()
 
     @callback
     def handle_push(self, event_data: dict[str, Any]) -> None:
@@ -186,7 +193,7 @@ async def async_setup_entry(
         entity = entities.get(event_data["classification"])
         if entity is None:
             return
-        if entity.hass is None:
+        if not entity.ready:
             # Just created: deliver this first event once it has been added.
             entity.pending = event_data
         else:

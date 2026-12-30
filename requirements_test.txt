@@ -1,2 +1,4 @@
 pytest
-pytest-homeassistant-custom-component
+pytest-homeassistant-custom-component==0.13.375
+# The HA 2026.10.4 test plugin still mocks recover_adapter, removed in v10.
+habluetooth==9.0.0

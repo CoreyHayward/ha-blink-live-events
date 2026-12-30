@@ -46,11 +46,11 @@ class BlinkCameraBinarySensor(BinarySensorEntity):
         self._attr_unique_id = f"{self._camera_id}_{classification}_binary"
 
         if classification == CLASSIFICATION_DOORBELL:
-            self._attr_device_class = BinarySensorDeviceClass.OCCUPANCY
-            self._attr_name = "Doorbell"
+            # A press is a short pulse, not an occupancy measurement.
+            self._attr_translation_key = "doorbell"
         else:
             self._attr_device_class = BinarySensorDeviceClass.MOTION
-            self._attr_name = "Motion"
+            self._attr_translation_key = "camera_motion"
 
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, self._camera_id)},
@@ -60,19 +60,23 @@ class BlinkCameraBinarySensor(BinarySensorEntity):
         )
 
     pending: dict[str, Any] | None = None
+    ready = False
 
     async def async_added_to_hass(self) -> None:
         """Deliver an event that arrived while the sensor was being added."""
         await super().async_added_to_hass()
+        self.ready = True
         if self.pending is not None:
             self.handle_push(self.pending)
             self.pending = None
 
     async def async_will_remove_from_hass(self) -> None:
         """Cancel any pending auto-off timer on removal."""
+        self.ready = False
         if self._unsub_reset is not None:
             self._unsub_reset()
             self._unsub_reset = None
+        await super().async_will_remove_from_hass()
 
     @callback
     def handle_push(self, event_data: dict[str, Any]) -> None:
@@ -132,7 +136,7 @@ async def async_setup_entry(
         sensor = sensors.get(event_data["classification"])
         if sensor is None:
             return
-        if sensor.hass is None:
+        if not sensor.ready:
             # Just created: deliver this first event once it has been added.
             sensor.pending = event_data
         else:

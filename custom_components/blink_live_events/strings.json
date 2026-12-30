@@ -46,6 +46,14 @@
       "camera_motion": {
         "name": "Camera motion"
       }
+    },
+    "binary_sensor": {
+      "doorbell": {
+        "name": "Doorbell"
+      },
+      "camera_motion": {
+        "name": "Motion"
+      }
     }
   }
 }
