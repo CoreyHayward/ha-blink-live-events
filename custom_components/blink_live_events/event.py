@@ -9,16 +9,19 @@ from homeassistant.components.event import (
     EventDeviceClass,
     EventEntity,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from . import BlinkLiveEventsConfigEntry
 from .const import (
     CLASSIFICATION_DOORBELL,
     CLASSIFICATION_MOTION,
+    CONF_CAMERA_ID,
     DOMAIN,
     EVENT_TYPE,
+    SIGNAL_CAMERA_EVENT,
 )
 
 
@@ -35,13 +38,13 @@ def _entity_event_attributes(data: dict[str, Any]) -> dict[str, Any]:
 
 
 class BlinkLiveEvent(EventEntity):
-    """Base event entity that listens for one receiver classification."""
+    """Global bridge event entity that listens for one receiver classification."""
 
     _classification: str
     _ha_event_type: str
 
     def __init__(self, entry_id: str, classification: str) -> None:
-        """Initialize an event entity."""
+        """Initialize a bridge event entity."""
         self._classification = classification
         self._attr_unique_id = f"{entry_id}_{classification}"
         self._attr_has_entity_name = True
@@ -73,7 +76,7 @@ class BlinkLiveEvent(EventEntity):
 
 
 class BlinkDoorbellEvent(BlinkLiveEvent):
-    """Doorbell presses from Blink doorbells."""
+    """Global doorbell presses from Blink doorbells."""
 
     _attr_device_class = EventDeviceClass.DOORBELL
     _attr_event_types: ClassVar[list[str]] = [DoorbellEventType.RING]
@@ -83,7 +86,7 @@ class BlinkDoorbellEvent(BlinkLiveEvent):
 
 
 class BlinkMotionEvent(BlinkLiveEvent):
-    """Motion events from Blink cameras."""
+    """Global motion events from Blink cameras."""
 
     _attr_device_class = EventDeviceClass.MOTION
     _attr_event_types: ClassVar[list[str]] = ["motion"]
@@ -92,15 +95,106 @@ class BlinkMotionEvent(BlinkLiveEvent):
     _ha_event_type = "motion"
 
 
+class BlinkCameraEventEntity(EventEntity):
+    """Per-camera event entity attached to a dedicated Blink camera device."""
+
+    def __init__(
+        self,
+        camera_info: dict[str, Any],
+        classification: str,
+    ) -> None:
+        """Initialize a per-camera event entity."""
+        self._camera_id = camera_info["camera_id"]
+        self._classification = classification
+        self._attr_has_entity_name = True
+        self._attr_unique_id = f"{self._camera_id}_{classification}"
+
+        if classification == CLASSIFICATION_DOORBELL:
+            self._attr_device_class = EventDeviceClass.DOORBELL
+            self._attr_event_types = [DoorbellEventType.RING]
+            self._attr_translation_key = "doorbell"
+            self._ha_event_type = DoorbellEventType.RING
+        else:
+            self._attr_device_class = EventDeviceClass.MOTION
+            self._attr_event_types = ["motion"]
+            self._attr_translation_key = "camera_motion"
+            self._ha_event_type = "motion"
+
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, self._camera_id)},
+            name=camera_info.get("name") or f"Blink Camera {self._camera_id}",
+            manufacturer="Blink",
+            model="Video Doorbell" if camera_info.get("is_doorbell") else "Camera",
+        )
+
+    pending: dict[str, Any] | None = None
+
+    async def async_added_to_hass(self) -> None:
+        """Deliver an event that arrived while the entity was being added."""
+        await super().async_added_to_hass()
+        if self.pending is not None:
+            self.handle_push(self.pending)
+            self.pending = None
+
+    @callback
+    def handle_push(self, event_data: dict[str, Any]) -> None:
+        """Trigger this entity when a matching event arrives for this camera."""
+        if event_data.get("classification") != self._classification:
+            return
+        self._trigger_event(
+            self._ha_event_type,
+            _entity_event_attributes(event_data),
+        )
+        self.async_write_ha_state()
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: BlinkLiveEventsConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Create the two event entities supported by the receiver."""
-    async_add_entities(
-        [
-            BlinkDoorbellEvent(entry.entry_id, CLASSIFICATION_DOORBELL),
-            BlinkMotionEvent(entry.entry_id, CLASSIFICATION_MOTION),
-        ]
+    """Create the combined events, or the events for one camera."""
+    if CONF_CAMERA_ID not in entry.data:
+        async_add_entities(
+            [
+                BlinkDoorbellEvent(entry.entry_id, CLASSIFICATION_DOORBELL),
+                BlinkMotionEvent(entry.entry_id, CLASSIFICATION_MOTION),
+            ]
+        )
+        return
+
+    camera_id = entry.data[CONF_CAMERA_ID]
+    entities: dict[str, BlinkCameraEventEntity] = {}
+
+    @callback
+    def _add_missing() -> None:
+        wanted = [CLASSIFICATION_MOTION]
+        if entry.data.get("is_doorbell"):
+            wanted.append(CLASSIFICATION_DOORBELL)
+        new = {
+            c: BlinkCameraEventEntity(dict(entry.data), c)
+            for c in wanted
+            if c not in entities
+        }
+        if new:
+            entities.update(new)
+            async_add_entities(new.values())
+
+    @callback
+    def _on_camera_event(event_data: dict[str, Any]) -> None:
+        _add_missing()
+        entity = entities.get(event_data["classification"])
+        if entity is None:
+            return
+        if entity.hass is None:
+            # Just created: deliver this first event once it has been added.
+            entity.pending = event_data
+        else:
+            entity.handle_push(event_data)
+
+    _add_missing()
+    entry.async_on_unload(
+        async_dispatcher_connect(
+            hass, f"{SIGNAL_CAMERA_EVENT}_{camera_id}", _on_camera_event
+        )
     )

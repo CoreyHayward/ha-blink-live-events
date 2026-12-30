@@ -4,11 +4,17 @@
       "user": {
         "title": "Add Blink Live Events",
         "description": "Create the local Home Assistant event endpoint. After setup, choose Configure to view its private receiver URL."
+      },
+      "discovery_confirm": {
+        "title": "Add {name}?",
+        "description": "Blink sent an event from {name}. Add it as a device?"
       }
     },
     "abort": {
-      "already_configured": "Blink Live Events is already configured."
-    }
+      "already_configured": "Blink Live Events is already configured.",
+      "already_in_progress": "This camera is already waiting to be added."
+    },
+    "flow_title": "{name}"
   },
   "options": {
     "step": {

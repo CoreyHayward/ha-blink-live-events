@@ -10,7 +10,7 @@ from homeassistant.components import webhook
 from homeassistant.core import callback
 from homeassistant.helpers.network import NoURLAvailableError
 
-from .const import DOMAIN
+from .const import CONF_CAMERA_ID, DOMAIN
 
 
 class BlinkLiveEventsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -19,7 +19,7 @@ class BlinkLiveEventsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     VERSION = 1
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> Any:
-        """Create an integration entry and its random webhook ID."""
+        """Create the main entry and its random webhook ID."""
         await self.async_set_unique_id(DOMAIN)
         self._abort_if_unique_id_configured()
 
@@ -30,6 +30,40 @@ class BlinkLiveEventsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             )
 
         return self.async_show_form(step_id="user", data_schema=vol.Schema({}))
+
+    async def async_step_integration_discovery(
+        self, discovery_info: dict[str, Any]
+    ) -> Any:
+        """Offer a camera seen in a push. HA adds the Ignore button itself."""
+        camera_id = discovery_info[CONF_CAMERA_ID]
+        await self.async_set_unique_id(f"camera_{camera_id}")
+        self._abort_if_unique_id_configured()
+        self._camera = dict(discovery_info)
+        self._camera["name"] = self._camera.get("name") or f"Blink Camera {camera_id}"
+        self.context["title_placeholders"] = {"name": self._camera["name"]}
+        return await self.async_step_discovery_confirm()
+
+    async def async_step_discovery_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> Any:
+        """Confirm adding a discovered camera."""
+        if user_input is not None:
+            return self.async_create_entry(
+                title=self._camera["name"], data=self._camera
+            )
+        self._set_confirm_only()
+        return self.async_show_form(
+            step_id="discovery_confirm",
+            description_placeholders={"name": self._camera["name"]},
+        )
+
+    @classmethod
+    @callback
+    def async_supports_options_flow(
+        cls, config_entry: config_entries.ConfigEntry
+    ) -> bool:
+        """Only the main entry has a receiver URL to configure."""
+        return CONF_CAMERA_ID not in config_entry.data
 
     @staticmethod
     @callback

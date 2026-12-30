@@ -6,19 +6,31 @@ from dataclasses import dataclass
 
 from aiohttp import web
 from homeassistant.components import webhook
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import SOURCE_INTEGRATION_DISCOVERY, ConfigEntry
 from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import discovery_flow
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 
-from .const import DOMAIN, EVENT_TYPE
+from .const import (
+    CLASSIFICATION_DOORBELL,
+    CONF_CAMERA_ID,
+    DOMAIN,
+    EVENT_TYPE,
+    SIGNAL_CAMERA_EVENT,
+)
 from .event_data import normalize_event
 
-PLATFORMS: tuple[Platform, ...] = (Platform.EVENT,)
+# The main entry owns the webhook and the two combined event entities.
+# Each added camera has its own entry, device and entities.
+HUB_PLATFORMS: tuple[Platform, ...] = (Platform.EVENT,)
+CAMERA_PLATFORMS: tuple[Platform, ...] = (Platform.EVENT, Platform.BINARY_SENSOR)
 
 
 @dataclass
 class BlinkLiveEventsRuntimeData:
-    """Runtime data for the receiver integration."""
+    """Runtime data for the main (webhook) entry."""
 
     webhook_id: str
 
@@ -26,10 +38,62 @@ class BlinkLiveEventsRuntimeData:
 type BlinkLiveEventsConfigEntry = ConfigEntry[BlinkLiveEventsRuntimeData]
 
 
+@callback
+def _async_route_to_camera(hass: HomeAssistant, event_data: dict) -> None:
+    """Send an event to its added camera, or offer the camera for discovery."""
+    if not (camera_id := event_data.get("camera_id")):
+        return
+
+    name = event_data.get("camera_name")
+    is_doorbell = event_data["classification"] == CLASSIFICATION_DOORBELL
+    entry = hass.config_entries.async_entry_for_domain_unique_id(
+        DOMAIN, f"camera_{camera_id}"
+    )
+
+    if entry is None:
+        discovery_flow.async_create_flow(
+            hass,
+            DOMAIN,
+            context={"source": SOURCE_INTEGRATION_DISCOVERY},
+            data={
+                CONF_CAMERA_ID: camera_id,
+                "name": name,
+                "is_doorbell": is_doorbell,
+                "network_id": event_data.get("network_id"),
+            },
+        )
+        return
+
+    if entry.source == "ignore" or entry.disabled_by:
+        return
+
+    # Doorbell pushes may carry no name, so learn it from a later motion push.
+    data = dict(entry.data)
+    if name:
+        data["name"] = name
+    if is_doorbell:
+        data["is_doorbell"] = True
+    if data != entry.data:
+        renamed = data.get("name") != entry.data.get("name")
+        hass.config_entries.async_update_entry(
+            entry,
+            data=data,
+            title=data["name"] if renamed else entry.title,
+        )
+        if renamed:
+            dev_reg = dr.async_get(hass)
+            if device := dev_reg.async_get_device_by_identifier(
+                (DOMAIN, camera_id), entry.entry_id
+            ):
+                dev_reg.async_update_device(device.id, name=data["name"])
+
+    async_dispatcher_send(hass, f"{SIGNAL_CAMERA_EVENT}_{camera_id}", event_data)
+
+
 async def _async_handle_webhook(
     hass: HomeAssistant, webhook_id: str, request: web.Request
 ) -> web.Response:
-    """Validate a receiver event, then publish it on the HA event bus."""
+    """Validate a receiver event, route it to its camera and publish it."""
     try:
         body = await request.json()
     except ValueError:
@@ -49,6 +113,7 @@ async def _async_handle_webhook(
             text="Unsupported or invalid Blink event",
         )
 
+    _async_route_to_camera(hass, event_data)
     hass.bus.async_fire(EVENT_TYPE, event_data)
     return web.Response(status=web.HTTPNoContent.status_code)
 
@@ -56,7 +121,11 @@ async def _async_handle_webhook(
 async def async_setup_entry(
     hass: HomeAssistant, entry: BlinkLiveEventsConfigEntry
 ) -> bool:
-    """Register the local webhook and event entity platform."""
+    """Set up the main webhook entry or one camera entry."""
+    if CONF_CAMERA_ID in entry.data:
+        await hass.config_entries.async_forward_entry_setups(entry, CAMERA_PLATFORMS)
+        return True
+
     webhook_id = entry.options.get("webhook_id") or entry.data["webhook_id"]
     entry.runtime_data = BlinkLiveEventsRuntimeData(webhook_id=webhook_id)
 
@@ -71,7 +140,7 @@ async def async_setup_entry(
     )
 
     try:
-        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+        await hass.config_entries.async_forward_entry_setups(entry, HUB_PLATFORMS)
     except Exception:
         webhook.async_unregister(hass, webhook_id)
         raise
@@ -82,8 +151,11 @@ async def async_setup_entry(
 async def async_unload_entry(
     hass: HomeAssistant, entry: BlinkLiveEventsConfigEntry
 ) -> bool:
-    """Unload entities and unregister the webhook."""
-    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+    """Unload one camera entry, or the main entry and its webhook."""
+    if CONF_CAMERA_ID in entry.data:
+        return await hass.config_entries.async_unload_platforms(entry, CAMERA_PLATFORMS)
+
+    if not await hass.config_entries.async_unload_platforms(entry, HUB_PLATFORMS):
         return False
 
     webhook.async_unregister(hass, entry.runtime_data.webhook_id)
